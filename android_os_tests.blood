@@ -1,0 +1,674 @@
+/// Comprehensive unit tests for `android_os`:
+/// - All six capability modules via `provide { Memory }` and individual `*.Memory` layers
+/// - Binary wire codec round-trips and malformed-payload rejection
+/// - End-to-end `*.Live` layers exercised over a deterministic in-memory `Bridge` mock
+/// - Real C23 JNI bridge (`BridgeNative` + `Bridge.Native`) ABI layout, FIFO event queue,
+///   and >4 KiB overflow buffer slab round-trips
+namespace android_os.tests
+
+// ============================================================================
+// Keystore tests
+// ============================================================================
+
+test "Keystore.Memory get, put, put_str, delete, and validation" {
+    provide { android_os.Keystore.Memory } {
+        assert android_os.Keystore.get("api_token")?.is_none()
+        assert !android_os.Keystore.delete("api_token")?
+
+        android_os.Keystore.put_str("api_token", "secret-token-value")?
+        assert android_os.Keystore.get_str("api_token")? == .Some("secret-token-value")
+
+        let raw: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+        android_os.Keystore.put("binary_key", raw)?
+        let got = android_os.Keystore.get("binary_key")?
+        assert got is .Some(v) && v.len() == 4u64 && v[0] == 0xde && v[3] == 0xef
+
+        // Invalid UTF-8 bytes fail cleanly in `get_str`
+        assert (try { android_os.Keystore.get_str("binary_key")? }) is .Err(.Decode { .. })
+
+        // Empty and NUL aliases are rejected before hitting the store
+        assert (try { android_os.Keystore.get("")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.Keystore.put("bad\0key", raw)? }) is .Err(.InvalidArgument { .. })
+
+        assert android_os.KeystoreControl.keys().len() == 2u64
+        assert android_os.Keystore.delete("api_token")?
+        assert android_os.Keystore.get("api_token")?.is_none()
+
+        // Fault injection via KeystoreControl
+        android_os.KeystoreControl.set_error(.Some(.Unavailable { reason: "keystore locked" }))
+        assert (try { android_os.Keystore.get("binary_key")? }) is .Err(.Unavailable { .. })
+        android_os.KeystoreControl.set_error(.None)
+        assert android_os.Keystore.get("binary_key")?.is_some()
+    }
+}
+
+// ============================================================================
+// Clipboard tests
+// ============================================================================
+
+test "Clipboard.Memory plain, sensitive OTP flag, and clear" {
+    provide { android_os.Clipboard.Memory } {
+        assert android_os.Clipboard.get_text()?.is_none()
+        assert android_os.ClipboardControl.write_count() == 0u64
+
+        android_os.Clipboard.set_plain("Hello Android")?
+        assert android_os.Clipboard.get_text()? == .Some("Hello Android")
+        assert android_os.ClipboardControl.last_entry() == .Some(android_os.ClipboardEntry {
+            text: "Hello Android",
+            label: "text",
+            sensitive: false,
+        })
+
+        android_os.Clipboard.set_sensitive("482910", "One-time code")?
+        assert android_os.Clipboard.get_text()? == .Some("482910")
+        assert android_os.ClipboardControl.last_entry() == .Some(android_os.ClipboardEntry {
+            text: "482910",
+            label: "One-time code",
+            sensitive: true,
+        })
+        assert android_os.ClipboardControl.write_count() == 2u64
+
+        android_os.Clipboard.clear()?
+        assert android_os.Clipboard.get_text()?.is_none()
+        assert (try { android_os.Clipboard.set_text("x", "bad\0label", false)? }) is .Err(.InvalidArgument { .. })
+    }
+}
+
+// ============================================================================
+// Notifications tests
+// ============================================================================
+
+test "Notifications.Memory channels, posting, replacement, cancel, and tap simulation" {
+    provide { android_os.Notifications.Memory } {
+        android_os.Notifications.create_channel(android_os.NotificationChannel {
+            id: "alerts",
+            name: "Alerts",
+            description: "High-priority alerts",
+            importance: .High,
+            vibration: true,
+            badge: true,
+        })?
+        assert android_os.NotificationsControl.channels().len() == 1u64
+
+        let actions: Vec<android_os.NotificationAction> = [
+            android_os.NotificationAction {
+                id: "reply",
+                title: "Reply",
+                deep_link: "app://example/thread/42?action=reply",
+            },
+        ]
+        android_os.Notifications.post(android_os.NotificationRequest {
+            id: 7i32,
+            tag: "thread-42",
+            channel_id: "alerts",
+            title: "Alice Example",
+            body: "See you at 3pm",
+            deep_link: "app://example/thread/42",
+            group_key: "messages",
+            ongoing: false,
+            auto_cancel: true,
+            actions,
+        })?
+        assert android_os.NotificationsControl.active_notifications().len() == 1u64
+
+        // Re-posting with the same (id, tag) replaces instead of duplicating
+        android_os.Notifications.post(android_os.NotificationRequest {
+            id: 7i32,
+            tag: "thread-42",
+            channel_id: "alerts",
+            title: "Alice Example",
+            body: "Updated message",
+        })?
+        let active = android_os.NotificationsControl.active_notifications()
+        assert active.len() == 1u64 && active[0].body == "Updated message"
+
+        android_os.NotificationsControl.simulate_tap(android_os.NotificationTap {
+            id: 7i32,
+            tag: "thread-42",
+            action_id: "reply",
+            deep_link: "app://example/thread/42?action=reply",
+        })
+        let taps = android_os.NotificationsControl.take_taps()
+        assert taps.len() == 1u64 && taps[0].action_id == "reply"
+        assert android_os.NotificationsControl.take_taps().len() == 0u64
+
+        android_os.Notifications.cancel(7i32, "thread-42")?
+        assert android_os.NotificationsControl.active_notifications().len() == 0u64
+
+        assert (try {
+            android_os.Notifications.create_channel(android_os.NotificationChannel { id: "", name: "Bad" })?
+        }) is .Err(.InvalidArgument { .. })
+    }
+}
+
+// ============================================================================
+// System tests
+// ============================================================================
+
+test "System.Memory haptics, share, open_url, photo picker, and permissions" {
+    provide { android_os.System.Memory } {
+        android_os.System.haptic(.Confirm)?
+        android_os.System.haptic(.Tick)?
+        assert android_os.SystemControl.haptics().len() == 2u64
+
+        android_os.System.share(android_os.SharePayload {
+            title: "Share link",
+            text: "https://example.com/item/1",
+            subject: "Check this out",
+        })?
+        assert android_os.SystemControl.shares().len() == 1u64
+
+        android_os.System.open_url("https://example.com")?
+        assert android_os.SystemControl.opened_urls() == ["https://example.com"]
+
+        // Photo picker returns None when no photo queued, then returns bounded bytes when seeded
+        assert android_os.System.pick_photo(android_os.PhotoPickOptions {})?.is_none()
+        android_os.SystemControl.set_next_photo(.Some(android_os.PickedPhoto {
+            uri: "content://media/picker/0/photo/101",
+            mime_type: "image/jpeg",
+            display_name: "sample.jpg",
+            bytes: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8],
+        }))
+        let picked = android_os.System.pick_photo(android_os.PhotoPickOptions {
+            max_bytes: 4u32,
+            include_bytes: true,
+        })?
+        assert picked is .Some(p) && p.display_name == "sample.jpg" && p.bytes.len() == 4u64
+
+        // Runtime permissions
+        android_os.SystemControl.set_permission("android.permission.READ_CONTACTS", .Granted)
+        android_os.SystemControl.set_permission("android.permission.POST_NOTIFICATIONS", .PermanentlyDenied)
+        assert android_os.System.check_permission("android.permission.READ_CONTACTS")? == .Granted
+        assert android_os.System.check_permission("android.permission.CAMERA")? == .Denied
+
+        let req_perms: [str; 2] = [
+            "android.permission.READ_CONTACTS",
+            "android.permission.POST_NOTIFICATIONS",
+        ]
+        let batch = android_os.System.request_permissions(1001i32, req_perms)?
+        assert batch.request_code == 1001i32 && batch.results.len() == 2u64
+        assert batch.results[0].status == .Granted
+        assert batch.results[1].status == .PermanentlyDenied
+    }
+}
+
+// ============================================================================
+// Contacts & CallLog tests
+// ============================================================================
+
+test "Contacts.Memory queries contacts and call log with filtering" {
+    provide { android_os.Contacts.Memory } {
+        android_os.ContactsControl.set_contacts([
+            android_os.Contact {
+                id: 1i64,
+                lookup_key: "k-alice",
+                display_name: "Alice Example",
+                phone_numbers: ["+15550100", "+15550101"],
+                photo_uri: .Some("content://com.android.contacts/contacts/1/photo"),
+                starred: true,
+            },
+            android_os.Contact {
+                id: 2i64,
+                lookup_key: "k-bob",
+                display_name: "Bob Sample",
+                phone_numbers: ["+15550199"],
+                photo_uri: .None,
+                starred: false,
+            },
+        ])
+        let starred = android_os.Contacts.query_contacts(android_os.ContactQuery {
+            starred_only: true,
+        })?
+        assert starred.len() == 1u64 && starred[0].display_name == "Alice Example"
+
+        let by_phone = android_os.Contacts.query_contacts(android_os.ContactQuery {
+            search: "0199",
+        })?
+        assert by_phone.len() == 1u64 && by_phone[0].display_name == "Bob Sample"
+
+        android_os.ContactsControl.set_call_log([
+            android_os.CallLogEntry {
+                id: 10i64,
+                number: "+15550100",
+                cached_name: .Some("Alice Example"),
+                call_type: .Missed,
+                timestamp_ms: 1_700_000_500_000i64,
+                duration_secs: 0i64,
+                is_new: true,
+            },
+            android_os.CallLogEntry {
+                id: 11i64,
+                number: "+15550199",
+                cached_name: .None,
+                call_type: .Outgoing,
+                timestamp_ms: 1_700_000_100_000i64,
+                duration_secs: 95i64,
+                is_new: false,
+            },
+        ])
+        let missed = android_os.Contacts.query_call_log(android_os.CallLogQuery {
+            missed_only: true,
+        })?
+        assert missed.len() == 1u64 && missed[0].id == 10i64
+
+        let recent = android_os.Contacts.query_call_log(android_os.CallLogQuery {
+            since_ms: 1_700_000_200_000i64,
+        })?
+        assert recent.len() == 1u64 && recent[0].number == "+15550100"
+    }
+}
+
+// ============================================================================
+// Telecom tests
+// ============================================================================
+
+test "Telecom.Memory call lifecycle, DTMF validation, audio routing, and default dialer" {
+    provide { android_os.Telecom.Memory } {
+        assert !android_os.Telecom.is_default_dialer()?
+        assert android_os.Telecom.request_default_dialer()?
+        assert android_os.Telecom.is_default_dialer()?
+
+        android_os.TelecomControl.upsert_call(android_os.CallInfo {
+            call_id: "call-1",
+            handle: "+15550100",
+            caller_display_name: "Alice Example",
+            state: .Ringing,
+            direction: .Incoming,
+            connect_time_ms: 0i64,
+            is_conference: false,
+            capabilities: android_os.CallCapabilities {
+                can_hold: true,
+                can_mute: true,
+                can_merge: false,
+                can_swap: false,
+                can_separate: false,
+            },
+        })
+
+        android_os.Telecom.send_command("call-1", .Answer)?
+        android_os.Telecom.send_command("call-1", .Hold)?
+        android_os.Telecom.send_command("call-1", .Unhold)?
+        android_os.Telecom.send_command("call-1", .PlayDtmf { tone: '5' })?
+        android_os.Telecom.send_command("call-1", .StopDtmf)?
+
+        // Invalid DTMF tone rejected cleanly
+        assert (try { android_os.Telecom.send_command("call-1", .PlayDtmf { tone: 'Z' })? }) is .Err(.InvalidArgument { .. })
+
+        let calls = android_os.Telecom.active_calls()?
+        assert calls.len() == 1u64 && calls[0].state == .Active
+        assert android_os.TelecomControl.sent_commands().len() == 5u64
+
+        android_os.Telecom.set_muted(true)?
+        android_os.Telecom.set_audio_route(.Speaker)?
+        let audio = android_os.Telecom.audio_state()?
+        assert audio.muted && audio.active_route == .Speaker
+        assert audio.supports(.Speaker) && !audio.supports(.Bluetooth)
+        assert (try { android_os.Telecom.set_audio_route(.Bluetooth)? }) is .Err(.Unavailable { .. })
+    }
+}
+
+test "Memory bundle wires all six services together" {
+    provide { android_os.Memory } {
+        android_os.Keystore.put_str("k", "v")?
+        android_os.Clipboard.set_sensitive("123456", "OTP")?
+        android_os.Notifications.create_channel(android_os.NotificationChannel { id: "c", name: "C" })?
+        android_os.System.haptic(.Click)?
+        assert android_os.Contacts.query_contacts(android_os.ContactQuery {})?.len() == 0u64
+        assert android_os.Telecom.active_calls()?.len() == 0u64
+        assert android_os.Keystore.get_str("k")? == .Some("v")
+        assert android_os.Clipboard.get_text()? == .Some("123456")
+    }
+}
+
+// ============================================================================
+// Wire codec round-trip and malformed-input tests
+// ============================================================================
+
+test "Binary wire codecs round-trip every domain type cleanly" {
+    let ch = android_os.NotificationChannel {
+        id: "calls",
+        name: "Calls",
+        description: "Incoming calls",
+        importance: .High,
+        vibration: true,
+        badge: false,
+    }
+    assert android_os.decode_notification_channel(android_os.encode_notification_channel(ch)?.view_of())? == ch
+
+    let req = android_os.NotificationRequest {
+        id: 42i32,
+        tag: "demo",
+        channel_id: "calls",
+        title: "Incoming call",
+        body: "Alice Example",
+        deep_link: "app://example/call/1",
+        group_key: "calls",
+        ongoing: true,
+        auto_cancel: false,
+        actions: [
+            android_os.NotificationAction { id: "ans", title: "Answer", deep_link: "app://example/answer" },
+        ],
+    }
+    assert android_os.decode_notification_request(android_os.encode_notification_request(req)?.view_of())? == req
+
+    let tap = android_os.NotificationTap {
+        id: 42i32,
+        tag: "demo",
+        action_id: "ans",
+        deep_link: "app://example/answer",
+    }
+    assert android_os.decode_notification_tap(android_os.encode_notification_tap(tap)?.view_of())? == tap
+
+    let photo = android_os.PickedPhoto {
+        uri: "content://media/picker/1",
+        mime_type: "image/png",
+        display_name: "avatar.png",
+        bytes: [0x89u8, 0x50u8, 0x4eu8, 0x47u8],
+    }
+    assert android_os.decode_picked_photo(android_os.encode_picked_photo(.Some(photo))?.view_of())? is .Some(p)
+        && p.uri == "content://media/picker/1" && p.bytes.len() == 4u64
+    assert android_os.decode_picked_photo(android_os.encode_picked_photo(.None)?.view_of())?.is_none()
+
+    let batch = android_os.PermissionBatch {
+        request_code: 9i32,
+        results: [
+            android_os.PermissionGrant { permission: "android.permission.CAMERA", status: .Granted },
+            android_os.PermissionGrant { permission: "android.permission.RECORD_AUDIO", status: .Denied },
+        ],
+    }
+    assert android_os.decode_permission_batch(android_os.encode_permission_batch(batch)?.view_of())? == batch
+
+    let contacts: Vec<android_os.Contact> = [
+        android_os.Contact {
+            id: 99i64,
+            lookup_key: "lk-99",
+            display_name: "Alice Example",
+            phone_numbers: ["+15550100"],
+            photo_uri: .Some("content://photo/99"),
+            starred: true,
+        },
+    ]
+    assert android_os.decode_contacts(android_os.encode_contacts(contacts.view_of())?.view_of())? == contacts
+
+    let log: Vec<android_os.CallLogEntry> = [
+        android_os.CallLogEntry {
+            id: 5i64,
+            number: "+15550100",
+            cached_name: .Some("Alice Example"),
+            call_type: .Incoming,
+            timestamp_ms: 1_700_000_000_000i64,
+            duration_secs: 120i64,
+            is_new: false,
+        },
+    ]
+    assert android_os.decode_call_log(android_os.encode_call_log(log.view_of())?.view_of())? == log
+
+    let call = android_os.CallInfo {
+        call_id: "c-1",
+        handle: "+15550100",
+        caller_display_name: "Alice Example",
+        state: .Holding,
+        direction: .Outgoing,
+        connect_time_ms: 1_700_000_001_000i64,
+        is_conference: true,
+        capabilities: android_os.CallCapabilities {
+            can_hold: true,
+            can_mute: true,
+            can_merge: true,
+            can_swap: true,
+            can_separate: false,
+        },
+    }
+    let calls: Vec<android_os.CallInfo> = [call.clone()]
+    assert android_os.decode_call_info(android_os.encode_call_info(call)?.view_of())? == call
+    assert android_os.decode_calls_list(android_os.encode_calls_list(calls.view_of())?.view_of())? == calls
+
+    let audio = android_os.CallAudioState {
+        muted: true,
+        active_route: .Bluetooth,
+        supported_routes_mask: android_os.AUDIO_ROUTE_EARPIECE_BIT | android_os.AUDIO_ROUTE_BLUETOOTH_BIT,
+    }
+    assert android_os.decode_audio_state(android_os.encode_audio_state(audio).view_of())? == audio
+
+    // Truncated / malformed frames are rejected cleanly
+    assert (try { android_os.decode_bool_resp([2u8])? }) is .Err(.Decode { .. })
+    assert (try { android_os.decode_bool_resp([1u8, 0u8])? }) is .Err(.Decode { .. })
+    assert (try { android_os.decode_audio_state([1u8, 0u8])? }) is .Err(.Decode { .. })
+}
+
+// ============================================================================
+// LiveService layers over a deterministic mock `Bridge`
+// ============================================================================
+
+priv layer MockWireBridge: android_os.Bridge {
+    fn is_attached() -> bool { true }
+
+    fn call(opcode: u32, req: [u8]) -> Vec<u8> fails { android_os.Error } {
+        if opcode == android_os.OP_KEYSTORE_GET {
+            let r = android_os.WireReader.new(req)
+            let alias = r.read_str()?
+            r.finish()?
+            if alias == "token" {
+                let bytes: Vec<u8> = [0x41u8, 0x42u8, 0x43u8]
+                android_os.encode_keystore_get_resp(.Some(bytes))?
+            } else {
+                android_os.encode_keystore_get_resp(.None)?
+            }
+        } else if opcode == android_os.OP_KEYSTORE_PUT {
+            Vec.new<u8>()
+        } else if opcode == android_os.OP_KEYSTORE_DELETE {
+            android_os.encode_bool_resp(true)
+        } else if opcode == android_os.OP_CLIPBOARD_GET {
+            android_os.encode_clipboard_get_resp(.Some("copied-via-wire"))?
+        } else if opcode == android_os.OP_CLIPBOARD_SET || opcode == android_os.OP_CLIPBOARD_CLEAR {
+            Vec.new<u8>()
+        } else if opcode == android_os.OP_NOTIF_CREATE_CHANNEL
+            || opcode == android_os.OP_NOTIF_POST
+            || opcode == android_os.OP_NOTIF_CANCEL
+            || opcode == android_os.OP_NOTIF_CANCEL_ALL
+            || opcode == android_os.OP_SYS_HAPTIC
+            || opcode == android_os.OP_SYS_SHARE
+            || opcode == android_os.OP_SYS_OPEN_URL
+            || opcode == android_os.OP_TELECOM_COMMAND
+            || opcode == android_os.OP_TELECOM_SET_MUTED
+            || opcode == android_os.OP_TELECOM_SET_AUDIO_ROUTE
+        {
+            Vec.new<u8>()
+        } else if opcode == android_os.OP_SYS_PICK_PHOTO {
+            android_os.encode_picked_photo(.Some(android_os.PickedPhoto {
+                uri: "content://picker/7",
+                mime_type: "image/webp",
+                display_name: "wire.webp",
+                bytes: [7u8, 8u8, 9u8],
+            }))?
+        } else if opcode == android_os.OP_SYS_CHECK_PERMISSION {
+            let w = android_os.WireWriter.with_capacity(1u64)
+            w.push_u8(android_os.PermissionStatus.Granted.to_tag())
+            w.into_vec()
+        } else if opcode == android_os.OP_SYS_REQUEST_PERMISSIONS {
+            let r = android_os.WireReader.new(req)
+            let code = r.read_i32()?
+            let n = r.read_u32()?.to_u64()
+            let grants: Vec<android_os.PermissionGrant> = Vec.with_capacity(n)
+            for _ in 0u64..n {
+                grants.push(android_os.PermissionGrant { permission: r.read_str()?, status: .Granted })
+            }
+            r.finish()?
+            android_os.encode_permission_batch(android_os.PermissionBatch { request_code: code, results: grants })?
+        } else if opcode == android_os.OP_CONTACTS_QUERY {
+            android_os.encode_contacts([
+                android_os.Contact {
+                    id: 1i64,
+                    lookup_key: "k1",
+                    display_name: "Alice Example",
+                    phone_numbers: ["+15550100"],
+                    photo_uri: .None,
+                    starred: true,
+                },
+            ])?
+        } else if opcode == android_os.OP_CONTACTS_CALL_LOG {
+            android_os.encode_call_log([])?
+        } else if opcode == android_os.OP_TELECOM_GET_CALLS {
+            android_os.encode_calls_list([])?
+        } else if opcode == android_os.OP_TELECOM_GET_AUDIO_STATE {
+            android_os.encode_audio_state(android_os.CallAudioState {
+                muted: false,
+                active_route: .Speaker,
+                supported_routes_mask: android_os.AUDIO_ROUTE_DEFAULT_MASK,
+            })
+        } else if opcode == android_os.OP_TELECOM_IS_DEFAULT_DIALER
+            || opcode == android_os.OP_TELECOM_REQUEST_DEFAULT_DIALER
+        {
+            android_os.encode_bool_resp(true)
+        } else {
+            fail android_os.Error.Unavailable { reason: "unknown opcode" }
+        }
+    }
+
+    fn poll_raw_event() -> Option<android_os.RawHostEvent> fails { android_os.Error } {
+        .None
+    }
+}
+
+test "LiveServices bundle round-trips all six services over wire codec" {
+    provide { MockWireBridge, android_os.LiveServices } {
+        assert android_os.Bridge.is_attached()
+        assert android_os.Keystore.get_str("token")? == .Some("ABC")
+        assert android_os.Keystore.get("missing")?.is_none()
+        android_os.Keystore.put_str("token", "XYZ")?
+        assert android_os.Keystore.delete("token")?
+
+        assert android_os.Clipboard.get_text()? == .Some("copied-via-wire")
+        android_os.Clipboard.set_sensitive("999000", "OTP")?
+        android_os.Clipboard.clear()?
+
+        android_os.Notifications.create_channel(android_os.NotificationChannel { id: "ch", name: "Ch" })?
+        android_os.Notifications.post(android_os.NotificationRequest {
+            id: 1i32,
+            channel_id: "ch",
+            title: "Hi",
+            body: "Body",
+        })?
+        android_os.Notifications.cancel(1i32, "")?
+        android_os.Notifications.cancel_all()?
+
+        android_os.System.haptic(.HeavyClick)?
+        android_os.System.share(android_os.SharePayload { text: "Hello" })?
+        android_os.System.open_url("https://example.com")?
+        let photo = android_os.System.pick_photo(android_os.PhotoPickOptions {})?
+        assert photo is .Some(p) && p.display_name == "wire.webp" && p.bytes == [7u8, 8u8, 9u8]
+        assert android_os.System.check_permission("android.permission.CAMERA")? == .Granted
+        let perms: [str; 1] = ["android.permission.CAMERA"]
+        let batch = android_os.System.request_permissions(77i32, perms)?
+        assert batch.request_code == 77i32 && batch.results.len() == 1u64
+
+        let contacts = android_os.Contacts.query_contacts(android_os.ContactQuery {})?
+        assert contacts.len() == 1u64 && contacts[0].display_name == "Alice Example"
+        assert android_os.Contacts.query_call_log(android_os.CallLogQuery {})?.len() == 0u64
+
+        assert android_os.Telecom.active_calls()?.len() == 0u64
+        android_os.Telecom.send_command("c1", .Answer)?
+        android_os.Telecom.set_muted(true)?
+        android_os.Telecom.set_audio_route(.Speaker)?
+        assert android_os.Telecom.audio_state()?.active_route == .Speaker
+        assert android_os.Telecom.is_default_dialer()?
+        assert android_os.Telecom.request_default_dialer()?
+    }
+}
+
+// ============================================================================
+// C23 JNI native bridge ABI, event queue, and overflow buffer tests
+// ============================================================================
+
+test "C23 JNI bridge matches Blood @repr(C) struct layout and handles fast-path + overflow events" {
+    provide { android_os.BridgeNative, android_os.Bridge.Native } {
+        // Verify C23 struct sizes match Blood `@repr(C)` structs byte-for-byte
+        let c_call_size: u32 = 0u32
+        let c_event_size: u32 = 0u32
+        android_os.BridgeNative.struct_sizes(mut c_call_size, mut c_event_size)
+        assert c_call_size.to_u64() == std.mem.size_of<android_os.NativeCallMeta>()
+        assert c_event_size.to_u64() == std.mem.size_of<android_os.NativeEventMeta>()
+        assert c_call_size == 16u32 && c_event_size == 16u32
+        assert android_os.BridgeNative.abi_version() == android_os.WIRE_VERSION
+        assert android_os.blood_abi_version() == android_os.WIRE_VERSION
+
+        // Non-Android host reports not attached and fails closed with NotAttached
+        assert !android_os.Bridge.is_attached()
+        assert (try { android_os.Bridge.call(android_os.OP_CLIPBOARD_GET, [])? }) is .Err(.NotAttached)
+
+        // Reset C23 FIFO event queue and test small fast-path event (< 4 KiB)
+        android_os.BridgeNative.clear_events()
+        assert android_os.poll_event()?.is_none()
+
+        let tap = android_os.NotificationTap {
+            id: 12i32,
+            tag: "inbox",
+            action_id: "open",
+            deep_link: "app://example/item/12",
+        }
+        let tap_bytes = android_os.encode_notification_tap(tap)?
+        assert android_os.BridgeNative.push_event(android_os.EV_NOTIFICATION_TAP, tap_bytes.view_of()) == android_os.STATUS_OK
+
+        // Push a large 12 KiB PickedPhoto event (> 4 KiB fast buffer) to exercise C23 overflow slab
+        let big_img: Vec<u8> = Vec.filled<u8>(12_288u64, 0x5au8)
+        big_img[0] = 0xffu8
+        big_img[12_287] = 0xd9u8
+        let big_photo = android_os.PickedPhoto {
+            uri: "content://media/picker/large",
+            mime_type: "image/jpeg",
+            display_name: "large.jpg",
+            bytes: big_img,
+        }
+        let photo_bytes = android_os.encode_picked_photo(.Some(big_photo))?
+        assert photo_bytes.len() > 4096u64
+        assert android_os.BridgeNative.push_event(android_os.EV_PHOTO_PICKED, photo_bytes.view_of()) == android_os.STATUS_OK
+
+        // Push a Telecom call removed event
+        let removed_bytes = android_os.encode_call_removed("call-99")?
+        assert android_os.BridgeNative.push_event(android_os.EV_CALL_REMOVED, removed_bytes.view_of()) == android_os.STATUS_OK
+
+        // Drain FIFO in order and verify every byte survived C23 fast-path + overflow copy
+        let ev1 = android_os.poll_event()?
+        assert ev1 == .Some(.NotificationTap { tap })
+
+        let ev2 = android_os.poll_event()?
+        assert ev2 is .Some(.PhotoPicked { photo: .Some(p) })
+            && p.display_name == "large.jpg"
+            && p.bytes.len() == 12_288u64
+            && p.bytes[0] == 0xffu8
+            && p.bytes[12_287] == 0xd9u8
+
+        let ev3 = android_os.poll_event()?
+        assert ev3 == .Some(.CallRemoved { call_id: "call-99" })
+
+        assert android_os.poll_event()?.is_none()
+    }
+}
+
+test "Regression checks for CallState wire tags, URL scheme allowlist, and frame headroom" {
+    // Android android.telecom.Call.STATE_AUDIO_PROCESSING == 12, STATE_SIMULATED_RINGING == 13
+    assert android_os.CallState.AudioProcessing.to_tag() == 12u8
+    assert android_os.CallState.from_tag(12u8) == .AudioProcessing
+    assert android_os.CallState.SimulateRinging.to_tag() == 13u8
+    assert android_os.CallState.from_tag(13u8) == .SimulateRinging
+
+    // Frame cap has headroom above max field size for headers/envelopes
+    assert android_os.MAX_WIRE_FRAME_BYTES > android_os.MAX_WIRE_FIELD_BYTES
+
+    // Open URL validates allowed schemes and rejects dangerous schemes
+    provide { android_os.System.Memory } {
+        android_os.System.open_url("https://example.com/docs")?
+        android_os.System.open_url("HTTP://example.com")?
+        android_os.System.open_url("mailto:alice@example.com")?
+        android_os.System.open_url("tel:+15550100")?
+        android_os.System.open_url("geo:0,0?q=Example")?
+        android_os.System.open_url("sms:+15550100")?
+
+        assert (try { android_os.System.open_url("file:///etc/hosts")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.System.open_url("content://com.example.app/secret")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.System.open_url("intent:#Intent;end")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.System.open_url("javascript:alert(1)")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.System.open_url("")? }) is .Err(.InvalidArgument { .. })
+        assert (try { android_os.System.open_url("example.com")? }) is .Err(.InvalidArgument { .. })
+    }
+}

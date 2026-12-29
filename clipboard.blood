@@ -1,0 +1,203 @@
+/// Typed Android Clipboard access with Android 13+ (`EXTRA_IS_SENSITIVE`) support
+/// for OTP codes, recovery keys, and passwords.
+namespace android_os
+
+pub const OP_CLIPBOARD_GET: u32 = 0x0201u32
+pub const OP_CLIPBOARD_SET: u32 = 0x0202u32
+pub const OP_CLIPBOARD_CLEAR: u32 = 0x0203u32
+
+/// Snapshot of a clipboard entry recorded by `Clipboard.Memory`.
+@derive(Eq, Show)
+pub struct ClipboardEntry {
+    pub text: str
+    pub label: str
+    pub sensitive: bool
+}
+
+/// Capability service for Android's `ClipboardManager`.
+pub shareable service Clipboard {
+    /// Reads the current primary clip text, or `.None` if the clipboard is empty or non-text.
+    fn get_text() -> Option<str> fails { Error };
+    /// Writes `text` with `label`; when `sensitive` is `true`, sets `ClipDescription.EXTRA_IS_SENSITIVE`
+    /// on Android 13+ so the OS clipboard preview masks the content.
+    fn set_text(text: str, label: str, sensitive: bool) fails { Error };
+    /// Clears the primary clipboard entry.
+    fn clear() fails { Error };
+}
+
+/// Convenience helper for copying sensitive secrets (OTPs, API keys, passwords).
+pub fn Clipboard.set_sensitive(text: str, label: str) needs { Clipboard } fails { Error } {
+    Clipboard.set_text(text, label, true)?
+}
+
+/// Convenience helper for copying ordinary plain text.
+pub fn Clipboard.set_plain(text: str) needs { Clipboard } fails { Error } {
+    Clipboard.set_text(text, "text", false)?
+}
+
+// ============================================================================
+// Wire codecs
+// ============================================================================
+
+pub fn encode_clipboard_set_req(text: str, label: str, sensitive: bool) -> Vec<u8> fails { Error } {
+    validate_no_nul(label, "clipboard label")?
+    let w = WireWriter.with_capacity(text.len() + label.len() + 9u64)
+    w.push_str(text)?
+    w.push_str(label)?
+    w.push_bool(sensitive)
+    w.into_vec()
+}
+
+pub fn decode_clipboard_get_resp(data: [u8]) -> Option<str> fails { Error } {
+    let r = WireReader.new(data)
+    let out = r.read_opt_str()?
+    r.finish()?
+    out
+}
+
+pub fn encode_clipboard_get_resp(text: Option<str>) -> Vec<u8> fails { Error } {
+    let w = WireWriter.new()
+    w.push_opt_str(text)?
+    w.into_vec()
+}
+
+// ============================================================================
+// Live layer over `Bridge`
+// ============================================================================
+
+/// Production `Clipboard` layer backed by `Bridge` (`AndroidClipboard.java`).
+pub layer Clipboard.Live: Clipboard needs { Bridge } {
+    fn get_text() -> Option<str> fails { Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_CLIPBOARD_GET, empty)?
+        decode_clipboard_get_resp(resp.view_of())?
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { Error } {
+        let req = encode_clipboard_set_req(text, label, sensitive)?
+        let resp = Bridge.call(OP_CLIPBOARD_SET, req.view_of())?
+        if resp.len() != 0u64 {
+            fail Error.Decode { offset: 0u64, detail: "unexpected payload on clipboard set" }
+        }
+    }
+
+    fn clear() fails { Error } {
+        let empty: [u8; 0] = []
+        let resp = Bridge.call(OP_CLIPBOARD_CLEAR, empty)?
+        if resp.len() != 0u64 {
+            fail Error.Decode { offset: 0u64, detail: "unexpected payload on clipboard clear" }
+        }
+    }
+}
+
+// ============================================================================
+// Offline in-memory test layer (`Clipboard.Memory` + `ClipboardControl`)
+// ============================================================================
+
+priv struct MemClipboardState {
+    current: Option<ClipboardEntry>
+    write_count: u64
+    forced_error: Option<Error>
+}
+
+priv fn empty_mem_clipboard() -> MemClipboardState {
+    MemClipboardState {
+        current: .None,
+        write_count: 0u64,
+        forced_error: .None,
+    }
+}
+
+/// Test inspection and fault-injection control paired with `Clipboard.Memory`.
+pub shareable service ClipboardControl {
+    fn last_entry() -> Option<ClipboardEntry>;
+    fn write_count() -> u64;
+    fn set_error(err: Option<Error>);
+    fn reset();
+}
+
+/// Pure in-memory `Clipboard` layer for deterministic offline unit tests.
+pub layer Clipboard.Memory: Clipboard, ClipboardControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemClipboardState>> =
+        std.sync.Shared.new_mutex<MemClipboardState>(empty_mem_clipboard())
+
+    fn get_text() -> Option<str> fails { Error } {
+        let result: Result<Option<str>, Error> = .Ok(.None)
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                result = .Err(err.clone())
+                return
+            }
+            result = match st.current {
+                .None => .Ok(.None),
+                .Some(entry) => .Ok(.Some(entry.text.clone())),
+            }
+        })
+        match move result {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn set_text(text: str, label: str, sensitive: bool) fails { Error } {
+        validate_no_nul(label, "clipboard label")?
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.current = .Some(ClipboardEntry {
+                text: text.clone(),
+                label: label.clone(),
+                sensitive,
+            })
+            st.write_count += 1u64
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn clear() fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            if st.forced_error is .Some(err) {
+                err_out = .Some(err.clone())
+                return
+            }
+            st.current = .None
+        })
+        if err_out is .Some(e) {
+            fail e
+        }
+    }
+
+    fn last_entry() -> Option<ClipboardEntry> {
+        let out: Option<ClipboardEntry> = .None
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            out = st.current.clone()
+        })
+        out
+    }
+
+    fn write_count() -> u64 {
+        let n: u64 = 0u64
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            n = st.write_count
+        })
+        n
+    }
+
+    fn set_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            st.forced_error = err.clone()
+        })
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemClipboardState, ()>(state, |mut st: MemClipboardState| {
+            st = empty_mem_clipboard()
+        })
+    }
+}
